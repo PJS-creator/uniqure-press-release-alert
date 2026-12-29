@@ -29,6 +29,13 @@ def fetch_html(url: str, timeout: int = 30) -> str:
     return resp.text
 
 
+def listing_count(html: str) -> int:
+    soup = BeautifulSoup(html, "html.parser")
+    return sum(1 for row in soup.select("tbody tr[data-no]")
+               if str(row.get("data-no", "")).isdigit() and row.select_one("td.gall_writer")
+               and row.select_one("td.gall_tit a[href]"))
+
+
 def parse_list(html: str, list_url: str, target_nick: str) -> List[DCPost]:
     soup = BeautifulSoup(html, "html.parser")
 
@@ -193,14 +200,23 @@ def main() -> int:
     alert_to = os.getenv("ALERT_TO", "").strip() or None
 
     if not target_nick:
-        return 0
+        print("::error::DC audit missing target")
+        return 1
 
     try:
         html = fetch_html(list_url)
-    except Exception:
-        return 0
+    except Exception as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", 0)
+        print(f"::error::DC audit request failed HTTP={status} kind={type(exc).__name__}")
+        return 1
+
+    rows = listing_count(html)
+    if not rows:
+        print("::error::DC audit no readable listing rows")
+        return 1
 
     posts = parse_list(html, list_url, target_nick)
+    print(f"DC audit rows={rows} matches={len(posts)}")
     if not posts:
         return 0
 
@@ -216,6 +232,7 @@ def main() -> int:
 
     # 새 글(번호가 더 큰 것들)만 추림
     new_posts = [p for p in posts if p.no > last_seen_no]
+    print(f"DC audit new={len(new_posts)}")
     if not new_posts:
         return 0
 
@@ -235,6 +252,8 @@ def main() -> int:
         if post.no > last_seen_no:
             last_seen_no = post.no
             save_state(state_file, last_seen_no, initialized=True)
+            if load_state(state_file).get("last_seen_no") != post.no:
+                raise RuntimeError("DC state readback failed")
 
     return 0
 
