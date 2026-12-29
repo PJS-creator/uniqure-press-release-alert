@@ -3,7 +3,8 @@ import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import List, Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit, urlencode, parse_qsl
+import time
 
 import requests
 from bs4 import BeautifulSoup
@@ -121,7 +122,7 @@ def load_state(path: str) -> dict:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
     except Exception:
-        return {"last_seen_no": 0, "initialized": False}
+        raise RuntimeError("Unreadable checkpoint") from None
     if "initialized" not in data:
         data["initialized"] = True
     return data
@@ -129,6 +130,7 @@ def load_state(path: str) -> dict:
 
 def save_state(path: str, last_seen_no: int, initialized: bool = True) -> None:
     state = {
+        **load_state(path),
         "last_seen_no": int(last_seen_no),
         "initialized": bool(initialized),
         "updated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -176,13 +178,63 @@ def create_issue(repo: str, token: str, alert_to: Optional[str], post: DCPost) -
     ]
     body = "\n".join(body_lines).strip() + "\n"
 
+    marker = f"<!-- dcinside-ha-{post.no} -->"
+    body = marker + "\n" + body
+    existing = requests.get(api_url, headers=headers, params={"state":"all", "per_page":100},
+                            timeout=12)
+    existing.raise_for_status()
+    if any((item.get("body") or "").startswith(marker) for item in existing.json()):
+        return
     payload = {"title": issue_title, "body": body}
     if alert_to:
         payload["assignees"] = [alert_to]
 
     r = requests.post(api_url, headers=headers, json=payload, timeout=30)
     if r.status_code >= 300:
-        raise RuntimeError(f"Failed to create issue: {r.status_code} {r.text}")
+        raise RuntimeError(f"Issue delivery failed: {r.status_code}")
+    receipt = requests.get(api_url + "/" + str(int(r.json()["number"])), headers=headers, timeout=12)
+    receipt.raise_for_status()
+    if receipt.json()["body"].strip() != body.strip():
+        raise RuntimeError("Issue readback mismatch")
+
+
+def page_numbers(html):
+    rows = BeautifulSoup(html, "html.parser").select("tbody tr[data-no]")
+    return [int(r["data-no"]) for r in rows if r["data-no"].isdigit()
+            and r.select_one("td.gall_writer") and r.select_one("td.gall_tit a[href]")]
+
+
+def read_window(first, url, nick, checkpoint):
+    # Advance only after overlapping the previous scanned listing, never just
+    # the last matching author. Keep the previous checkpoint on overflow.
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    found, seen = {}, set()
+    html = first
+    for page in range(1, 6):
+        numbers = page_numbers(html)
+        if not numbers or not set(numbers).difference(seen):
+            raise RuntimeError("Unreadable or repeated page")
+        seen.update(numbers)
+        for item in parse_list(html, url, nick):
+            found[item.no] = item
+        if not checkpoint or min(numbers) <= checkpoint:
+            return sorted(found.values(), key=lambda p: -p.no), max(seen), page
+        if page < 5:
+            query["page"] = str(page+1)
+            html = fetch_html(urlunsplit(parts._replace(query=urlencode(query))), timeout=12)
+    raise RuntimeError("Listing gap exceeds scan allowance")
+
+
+def advance_listing(path, highest):
+    state = load_state(path)
+    if highest <= state.get("scanned_through", 0):
+        return
+    state["scanned_through"] = highest
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, ensure_ascii=False, indent=2)
+    if load_state(path).get("scanned_through") != highest:
+        raise RuntimeError("Listing readback mismatch")
 
 
 def main() -> int:
@@ -204,7 +256,11 @@ def main() -> int:
         return 1
 
     try:
-        html = fetch_html(list_url)
+        try:
+            html = fetch_html(list_url, timeout=12)
+        except (requests.Timeout, requests.ConnectionError):
+            time.sleep(2)
+            html = fetch_html(list_url, timeout=12)
     except Exception as exc:
         status = getattr(getattr(exc, "response", None), "status_code", 0)
         print(f"::error::DC audit request failed HTTP={status} kind={type(exc).__name__}")
@@ -215,9 +271,12 @@ def main() -> int:
         print("::error::DC audit no readable listing rows")
         return 1
 
-    posts = parse_list(html, list_url, target_nick)
+    state = load_state(state_file)
+    posts, highest, pages = read_window(html, list_url, target_nick, state.get("scanned_through", 0))
+    print(f"DC listing pages={pages}")
     print(f"DC audit rows={rows} matches={len(posts)}")
     if not posts:
+        advance_listing(state_file, highest)
         return 0
 
     state = load_state(state_file)
@@ -228,12 +287,14 @@ def main() -> int:
     if not initialized:
         latest_no = posts[0].no
         save_state(state_file, latest_no, initialized=True)
+        advance_listing(state_file, highest)
         return 0
 
     # 새 글(번호가 더 큰 것들)만 추림
     new_posts = [p for p in posts if p.no > last_seen_no]
     print(f"DC audit new={len(new_posts)}")
     if not new_posts:
+        advance_listing(state_file, highest)
         return 0
 
     # 오래된 것부터 이슈 생성
@@ -254,6 +315,7 @@ def main() -> int:
             save_state(state_file, last_seen_no, initialized=True)
             if load_state(state_file).get("last_seen_no") != post.no:
                 raise RuntimeError("DC state readback failed")
+    advance_listing(state_file, highest)
 
     return 0
 
