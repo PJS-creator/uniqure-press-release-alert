@@ -2,83 +2,33 @@ name: Watch DCInside (uniqure, ㅎㅇ)
 
 on:
   workflow_dispatch:
-  schedule:
-    # Public repository backup only. Avoid a second scrape if dispatch is live.
-    - cron: '7,27,47 * * * *'
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
-concurrency:
-  group: dcinside-watch
-  cancel-in-progress: false
+    inputs:
+      dry_run:
+        description: "실제 목록과 Google 알리미 조회만 실행 (이슈, 체크포인트 변경 없음)"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
-  actions: read
-  issues: write
+  contents: read
+  issues: read
 
 jobs:
   dcinside-watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.ref_name }}
-
-      - name: Check actual dispatch receipts
-        id: backup
-        if: github.event_name == 'schedule'
-        uses: actions/github-script@v8
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          script: |
-            const {data} = await github.rest.actions.listWorkflowRuns({
-              ...context.repo, workflow_id:'watch_dcinside_ha.yml',
-              event:'workflow_dispatch', per_page:4
-            });
-            if (data.workflow_runs.some(r=>r.conclusion==='success' && Date.now()-Date.parse(r.created_at)<10*60000))
-              core.setOutput('skip','true');
-            else core.warning('Dispatch receipt missing. Using scheduled backup.');
-
-      - name: Set up Python
-        if: steps.backup.outputs.skip != 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: "pip"
-          cache-dependency-path: requirements.txt
-
-      - name: Install dependencies
-        if: steps.backup.outputs.skip != 'true'
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Run DCInside watcher
-        if: steps.backup.outputs.skip != 'true'
+          python-version: '3.12'
+      - name: Install watcher dependencies
+        run: python -m pip install -q requests==2.34.2 beautifulsoup4==4.15.0 playwright==1.66.1
+      - name: Check personal listing in a fresh Chrome session
+        run: python dc_listing.py "$RUNNER_TEMP/listing.json"
+      - name: Check private Google Alerts feed
         env:
-          DC_LIST_URL: "https://gall.dcinside.com/mini/board/lists/?id=uniqure"
-          TARGET_NICK: "ㅎㅇ"
-          STATE_FILE: "state_dcinside_ha.json"
-          ALERT_TO: "PJS-creator"   # ← 본인 깃허브 아이디
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-        run: |
-          python watch_dcinside_ha.py
-
-      - name: Commit state if changed
-        if: steps.backup.outputs.skip != 'true'
-        run: |
-          if git diff --quiet; then
-            echo "No state change."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add state_dcinside_ha.json
-          git commit -m "Update last seen DCInside post for TARGET_NICK"
-          git push
-          git fetch origin "$GITHUB_REF_NAME"
-          git diff --quiet HEAD FETCH_HEAD -- state_dcinside_ha.json
+          DC_GOOGLE_ALERTS_FEED: ${{ secrets.DC_GOOGLE_ALERTS_FEED }}
+        run: python -c 'import dc_feed; dc_feed.load_feed()'
