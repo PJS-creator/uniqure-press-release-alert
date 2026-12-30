@@ -9,7 +9,9 @@ from urllib.parse import quote
 
 import watch_dcinside_ha as watcher
 from dc_feed import article_no, load_feed, parse_feed
-from dc_listing import VIEW, listing, read_window
+from dc_listing import VIEW, capture_ids, listing, read_window
+from dc_article import article_text
+from dc_archive import check_private, save, main as archive_main
 
 
 def row(no, nick, title="글 제목", kind="일반"):
@@ -148,6 +150,96 @@ class WatchTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             watcher.process(None, None, self.path, True)
         self.assertEqual(watcher.read_state(self.path), self.initial)
+
+
+    def test_article_capture_excludes_unrelated_text_and_validates_id(self):
+        html = """<div class="gallview_head"><span class="title_subject">개인 제목</span>
+        <div class="gall_writer" data-nick="ㅎㅇ"><span class="gall_date">2026.12.30 23:21</span>
+        </div></div><div class="write_div"><p>첫 문장<br>두 줄</p><p>본문 끝</p>
+        <script>hidden</script><img src="https://img.example.org/a.jpg"></div>
+        <div class="comments">comment</div>"""
+        text = article_text(html, VIEW + "8749", 8749)
+        for value in ("개인 제목", "첫 문장\n두 줄", "본문 끝", "2026.12.30 23:21",
+                      "https://img.example.org/a.jpg", VIEW + "8749"):
+            self.assertIn(value, text)
+        self.assertNotIn("comment", text)
+        self.assertNotIn("hidden", text)
+        for bad in (html.replace("ㅎㅇ", "타인"), html.replace("write_div", "absent"),
+                    "<title>Just a moment</title>"):
+            with self.assertRaises(ValueError):
+                article_text(bad, VIEW + "8749", 8749)
+        with self.assertRaises(ValueError):
+            article_text(html, VIEW + "8750", 8749)
+
+    def test_public_output_has_no_title_or_body(self):
+        scan = {"highest": 8747, "count": 2, "posts": {"8747": "SECRET-TITLE"},
+                "attempted": [8747]}
+        self.api.side_effect = [[[]], {"number": 123}, receipt(8747)]
+        with patch("builtins.print") as log:
+            watcher.process(scan, None, self.path, True, saved=[8747])
+        self.assertNotIn("SECRET-TITLE", str(self.api.call_args_list))
+        self.assertNotIn("SECRET-TITLE", str(log.call_args_list))
+        self.assertNotIn("SECRET-TITLE", self.path.read_text())
+        self.assertEqual(watcher.read_state(self.path)["pending_archive"], {})
+
+    def test_missing_body_retries_without_another_issue(self):
+        scan = {"highest": 8747, "count": 2, "posts": {"8747": "글"}, "attempted": [8747]}
+        self.api.side_effect = [[[]], {"number": 123}, receipt(8747)]
+        with patch.object(watcher, "time", return_value=1000):
+            watcher.process(scan, None, self.path, True)
+        state = watcher.read_state(self.path)
+        retry_scan = dict(scan, posts={})
+        self.assertEqual(capture_ids(retry_scan, {}, state, 1500), [])
+        self.assertEqual(capture_ids(retry_scan, {}, state, 1600), [8747])
+        with patch.object(watcher, "time", return_value=1600):
+            watcher.process(retry_scan, None, self.path, True)
+        self.assertEqual(watcher.read_state(self.path)["pending_archive"]["8747"]["attempts"], 2)
+        watcher.process(retry_scan, None, self.path, True, saved=[8747])
+        self.assertEqual(watcher.read_state(self.path)["pending_archive"], {})
+        self.assertEqual(self.api.call_count, 3)
+
+    def test_rss_only_alert_keeps_archive_pending(self):
+        self.api.side_effect = [[[]], {"number": 123}, receipt(8747)]
+        watcher.process(None, ({"8747": "글"}, set()), self.path, True)
+        state = watcher.read_state(self.path)
+        self.assertIn("8747", state["pending_archive"])
+        scan = {"highest": 8748, "posts": {"8747": "글"}, "count": 3, "attempted": [8747]}
+        self.assertEqual(capture_ids(scan, {"8747": ""}, state, 3000), [8747])
+        watcher.process(scan, None, self.path, True, saved=[8747])
+        self.assertEqual(self.api.call_count, 3)
+        self.assertEqual(watcher.read_state(self.path)["pending_archive"], {})
+
+    def test_storage_fails_closed_on_public_or_unknown_repository(self):
+        for status in (200, 301, 403, 500):
+            with patch("dc_archive.requests.get", return_value=Mock(status_code=status)):
+                with self.assertRaises(RuntimeError):
+                    check_private()
+        with patch("dc_archive.requests.get", return_value=Mock(status_code=404)):
+            check_private()
+        with self.assertRaises(ValueError):
+            save({"../outside": "forbidden"})
+        with self.assertRaises(ValueError):
+            save({"8747": "Invalid or missing body"})
+        self.assertEqual(save({}), [])
+
+
+
+    def test_storage_outage_does_not_expose_text_or_claim_success(self):
+        capture = self.path.parent / "captured.json"
+        capture.write_text(json.dumps({"8747": "ONLY-PRIVATE"}))
+        with patch("sys.argv", ["dc_archive.py", str(self.path.parent)]), \
+             patch("dc_archive.save", side_effect=RuntimeError("ONLY-PRIVATE")), \
+             patch("builtins.print") as output:
+            archive_main()
+        self.assertNotIn("ONLY-PRIVATE", str(output.call_args_list))
+        self.assertEqual(json.loads((self.path.parent / "saved.json").read_text()), [])
+
+    def test_unread_posts_have_priority_over_retry_backlog(self):
+        state = dict(self.initial, pending_archive={
+            str(n): {"next_at": n, "attempts": 3} for n in range(8700, 8710)})
+        scan = {"highest": 8747, "posts": {"8747": "새 글"}}
+        self.assertEqual(capture_ids(scan, {"8748": ""}, state, 9999),
+                         [8748, 8747, 8700, 8701, 8702, 8703])
 
 
 if __name__ == "__main__":

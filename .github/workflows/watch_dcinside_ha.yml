@@ -1,6 +1,6 @@
 name: Watch DCInside (uniqure, ㅎㅇ)
 
-run-name: ${{ (inputs.dry_run || inputs.archive_test) && 'DCInside read-only check' || 'Watch DCInside (uniqure, ㅎㅇ)' }}
+run-name: ${{ inputs.archive_test && 'Private archive check' || inputs.dry_run && 'DCInside read-only check' || 'Watch DCInside (uniqure, ㅎㅇ)' }}
 
 on:
   workflow_dispatch:
@@ -61,7 +61,7 @@ jobs:
         run: |
           endpoint="repos/$GITHUB_REPOSITORY/actions/workflows/watch_dcinside_ha.yml/runs"
           run_id=$(gh api "$endpoint?branch=main&event=workflow_dispatch&status=success&per_page=5" \
-            --jq '[.workflow_runs[] | select(.display_title != "DCInside read-only check")
+            --jq '[.workflow_runs[] | select(.display_title == "Watch DCInside (uniqure, ㅎㅇ)")
               | select((now - (.created_at | fromdateiso8601)) < 900)][0].id // empty') || run_id=""
           confirmed=0
           if [[ -n "$run_id" ]]; then

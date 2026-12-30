@@ -108,7 +108,15 @@ def main():
                    + secrets.token_hex(32) + "\n두 번째 줄\n"}
     else:
         records = json.loads((args.directory / "captured.json").read_text(encoding="utf-8"))
-    saved = save(records, probe=args.probe)
+    try:
+        saved = save(records, probe=args.probe)
+    except Exception as error:
+        if args.probe:
+            raise
+        # A failed archive must never cause a public copy or suppress an alert.
+        # An empty receipt leaves every unsaved ID eligible for a retry.
+        print(f"::warning::Private storage unavailable ({type(error).__name__}); retry pending")
+        saved = []
     if args.probe:
         print("Verified private UTF-8 round trip. Temporary check branch removed.")
     else:
