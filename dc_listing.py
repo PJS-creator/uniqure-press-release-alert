@@ -2,6 +2,7 @@
 import json
 import sys
 from pathlib import Path
+from time import monotonic
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
@@ -71,18 +72,21 @@ def browser_scan(checkpoint):
             page = browser.new_page()
 
             def fetch(url):
-                response = page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                # Wait for the actual table, not DOMContentLoaded on an intermediate page.
+                started = monotonic()
+                response = page.goto(url, wait_until="commit", timeout=15000)
                 # Let Chrome finish normal JavaScript navigation. No clicks,
                 # cookie imports, CAPTCHA handling or custom browser identity.
                 try:
-                    page.locator("table.gall_list tbody tr[data-no]").first.wait_for(
-                        state="attached", timeout=15000
+                    page.locator("table.gall_list tbody tr[data-no] td.gall_writer").first.wait_for(
+                        state="attached", timeout=45000 if url == LIST else 20000
                     )
                 except BrowserTimeout:
                     status = response.status if response else 0
                     raise ValueError(f"No listing after page load (initial HTTP {status})") from None
                 if not page.url.startswith(LIST):
                     raise ValueError("Unexpected listing redirect")
+                print(f"Listing rendered in {monotonic() - started:.1f}s")
                 return page.content()
 
             return read_window(fetch, checkpoint)
