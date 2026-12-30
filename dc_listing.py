@@ -63,10 +63,10 @@ def read_window(fetch, checkpoint):
 
 
 def browser_scan(checkpoint):
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import TimeoutError as BrowserTimeout, sync_playwright
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(channel="chrome")
+        browser = playwright.chromium.launch(channel="chrome", headless=False)
         try:
             page = browser.new_page()
 
@@ -74,7 +74,6 @@ def browser_scan(checkpoint):
                 response = page.goto(url, wait_until="domcontentloaded", timeout=25000)
                 # Let Chrome finish normal JavaScript navigation. No clicks,
                 # cookie imports, CAPTCHA handling or custom browser identity.
-                from playwright.sync_api import TimeoutError as BrowserTimeout
                 try:
                     page.locator("table.gall_list tbody tr[data-no]").first.wait_for(
                         state="attached", timeout=15000
