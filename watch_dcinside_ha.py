@@ -1,4 +1,4 @@
-"""Deliver verified personal uniQure alerts. No copying of article bodies."""
+"""Publish minimal GitHub notifications; keep private snapshots separate."""
 import argparse
 import json
 import os
@@ -7,8 +7,8 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from time import time
 
-from dc_feed import load_feed
 from dc_listing import TARGET as NICK, VIEW as BOARD
 
 REPO = "PJS-creator/uniqure-press-release-alert"
@@ -27,10 +27,9 @@ class Post:
         return f"<!-- dcinside-ha-{self.no} -->"
 
     def payload(self):
-        # Keep untrusted titles out of the issue body and suppress extra mentions.
-        title = " ".join(self.title.split()).replace("@", "＠")[:170]
+        # Public notifications must not contain the title or article text.
         return {
-            "title": f"[DCInside] {NICK} 새 글: {title}",
+            "title": f"[DCInside] {NICK} 새 글 {self.no}번",
             "body": (
                 f"{self.marker}\n유니큐어 미니갤에서 {NICK} 님의 새 글을 찾았습니다.\n\n"
                 f"[{self.no}번 글 읽기]({BOARD}{self.no})\n\n@{OWNER}"
@@ -96,7 +95,7 @@ def report(message, warning=False):
             output.write(f"- {message}\n")
 
 
-def process(scan, feed, path=STATE, publish=False):
+def process(scan, feed, path=STATE, publish=False, saved=()):
     state = read_state(path)
     checkpoint = state["scanned_through"]
     done = state.get("alert_issues", {})
@@ -126,15 +125,31 @@ def process(scan, feed, path=STATE, publish=False):
     report(f"ㅎㅇ 새 글 후보 {len(candidates)}개 · " + ("운영 실행" if publish else "발송 없는 테스트"))
     if not publish:
         return candidates
+    retries = {k: v.copy() for k, v in state.get("pending_archive", {}).items()}
     for post in candidates:
         number = deliver(post)
+        if post.no not in saved:
+            retries.setdefault(str(post.no), {"attempts": 0, "next_at": 0})
         done[str(post.no)] = number
         state["last_seen_no"] = max(state["last_seen_no"], post.no)
         state["updated_at_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         report(f"글 {post.no}번 · GitHub 이슈 #{number} 생성 및 담당자 확인 완료")
 
     # Retain receipts for feed-only deliveries until the scan catches up.
-    if through != checkpoint or candidates:
+    for no in saved:
+        retries.pop(str(no), None)
+    for no in (scan or {}).get("attempted", []):
+        item = retries.get(str(no))
+        if item is not None:
+            item["attempts"] += 1
+            delay = min(86400, 600 * 2 ** min(8, item["attempts"] - 1))
+            item["next_at"] = int(time()) + delay
+    if saved:
+        report(f"비공개 보관 파일 {len(saved)}개 검증 완료")
+    if retries:
+        report(f"본문 저장 대기 {len(retries)}건 · 목록 확인 후 재시도", warning=True)
+    if through != checkpoint or candidates or retries != state.get("pending_archive", {}):
+        state["pending_archive"] = retries
         state["scanned_through"] = through
         state["alert_issues"] = {k: v for k, v in done.items() if int(k) > through}
         path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -145,25 +160,23 @@ def process(scan, feed, path=STATE, publish=False):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("listing", type=Path)
+    parser.add_argument("directory", type=Path)
     parser.add_argument("--publish", action="store_true")
     args = parser.parse_args()
     if args.publish and (os.getenv("GITHUB_REPOSITORY") != REPO
                          or os.getenv("GITHUB_REF") != "refs/heads/main"
                          or not os.getenv("GH_TOKEN")):
         raise RuntimeError("Publishing requires the production Actions context")
-    scan = json.loads(args.listing.read_text(encoding="utf-8"))
-    try:
-        feed = load_feed()
-    except Exception as error:
-        # Never include an exception containing the private feed URL in logs.
-        report(f"Google Alerts unavailable ({type(error).__name__})", warning=True)
-        feed = None
+    scan = json.loads((args.directory / "listing.json").read_text(encoding="utf-8"))
+    feed = json.loads((args.directory / "feed.json").read_text(encoding="utf-8"))
+    saved = []
+    if args.publish:
+        saved = json.loads((args.directory / "saved.json").read_text(encoding="utf-8"))
     if not args.publish:
         github(f"assignees/{OWNER}")
         github("issues?state=all&per_page=1")
         print("Verified issue read access and assignee eligibility; no writes")
-    process(scan, feed, publish=args.publish)
+    process(scan, feed, publish=args.publish, saved=saved)
 
 
 if __name__ == "__main__":

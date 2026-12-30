@@ -49,7 +49,7 @@ jobs:
   dcinside-watch:
     if: ${{ !inputs.archive_test }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 9
     env:
       PUBLISH: ${{ github.ref == 'refs/heads/main' && !inputs.dry_run }}
     steps:
@@ -62,7 +62,7 @@ jobs:
           endpoint="repos/$GITHUB_REPOSITORY/actions/workflows/watch_dcinside_ha.yml/runs"
           run_id=$(gh api "$endpoint?branch=main&event=workflow_dispatch&status=success&per_page=5" \
             --jq '[.workflow_runs[] | select(.display_title != "DCInside read-only check")
-              | select((now - (.created_at | fromdateiso8601)) < 3300)][0].id // empty') || run_id=""
+              | select((now - (.created_at | fromdateiso8601)) < 900)][0].id // empty') || run_id=""
           confirmed=0
           if [[ -n "$run_id" ]]; then
             confirmed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" \
@@ -87,26 +87,39 @@ jobs:
       - name: Run isolated delivery and state tests
         if: steps.backup.outputs.skip != 'true'
         run: python -m unittest -v test_dcinside_ha
+      - name: Read private Google Alerts feed
+        if: steps.backup.outputs.skip != 'true'
+        env:
+          DC_GOOGLE_ALERTS_FEED: ${{ secrets.DC_GOOGLE_ALERTS_FEED }}
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/ha"
+          python dc_feed.py "$RUNNER_TEMP/ha"
       - name: Check personal listing in a fresh Chrome session
         if: steps.backup.outputs.skip != 'true'
         id: listing
         run: |
-          xvfb-run -a python dc_listing.py "$RUNNER_TEMP/listing.json"
-          if jq -e '.count > 0' "$RUNNER_TEMP/listing.json" > /dev/null; then
+          args=()
+          if [[ "$PUBLISH" != true ]]; then args+=(--sample); fi
+          xvfb-run -a python dc_listing.py "$RUNNER_TEMP/ha" "${args[@]}"
+          if jq -e '.count > 0' "$RUNNER_TEMP/ha/listing.json" > /dev/null; then
             echo "confirmed=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Listing confirmed
         if: steps.listing.outputs.confirmed == 'true'
-        run: jq '{highest, count, pages}' "$RUNNER_TEMP/listing.json"
-      - name: Check Google Alerts and process matches
+        run: jq '{highest, count, pages}' "$RUNNER_TEMP/ha/listing.json"
+      - name: Save and verify private snapshots
+        if: steps.backup.outputs.skip != 'true' && env.PUBLISH == 'true'
+        env:
+          DC_HA_ARCHIVE_KEY: ${{ secrets.DC_HA_ARCHIVE_KEY }}
+        run: python dc_archive.py "$RUNNER_TEMP/ha"
+      - name: Process minimal public notifications
         if: steps.backup.outputs.skip != 'true'
         env:
-          DC_GOOGLE_ALERTS_FEED: ${{ secrets.DC_GOOGLE_ALERTS_FEED }}
           GH_TOKEN: ${{ github.token }}
         run: |
           args=()
           if [[ "$PUBLISH" == true ]]; then args+=(--publish); fi
-          python watch_dcinside_ha.py "$RUNNER_TEMP/listing.json" "${args[@]}"
+          python watch_dcinside_ha.py "$RUNNER_TEMP/ha" "${args[@]}"
       - name: Commit and verify the checkpoint only after delivery
         if: steps.backup.outputs.skip != 'true' && env.PUBLISH == 'true'
         env:
@@ -123,3 +136,12 @@ jobs:
             -f content="$(base64 -w0 "$file")" --silent
           test "$(gh api "$endpoint?ref=main" --jq .sha)" = "$(git hash-object "$file")"
           echo "Verified remote checkpoint."
+      - name: Clear private working files
+        if: always()
+        run: |
+          python - <<'PY'
+          import os, pathlib
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ha"
+          for name in ("captured.json", "listing.json", "feed.json", "saved.json"):
+              (root / name).unlink(missing_ok=True)
+          PY

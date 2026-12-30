@@ -63,8 +63,28 @@ def read_window(fetch, checkpoint):
     raise ValueError("Listing gap exceeds five pages")
 
 
-def browser_scan(checkpoint):
+def capture_ids(scan, indexed, state, now):
+    """Prioritize freshly listed matches. Old unavailable posts back off."""
+    done = state.get("alert_issues", {})
+    new = {int(k) for k in scan["posts"] if k not in done}
+    new.update(int(k) for k in indexed if k not in done and int(k) > scan["highest"])
+    retry = sorted((v["next_at"], int(k)) for k, v in state.get("pending_archive", {}).items()
+                   if v["next_at"] <= now and int(k) not in new)
+    return (sorted(new, reverse=True) + [n for _, n in retry])[:6]
+
+
+def get_article(page, no):
+    from dc_article import article_text
+
+    page.goto(f"{VIEW}{no}", wait_until="domcontentloaded", timeout=15000)
+    page.locator(".gallview_head .title_subject").first.wait_for(state="attached", timeout=12000)
+    page.locator(".write_div").first.wait_for(state="attached", timeout=10000)
+    return article_text(page.content(), page.url, no)
+
+
+def browser_scan(state, indexed, test_article=False):
     from playwright.sync_api import TimeoutError as BrowserTimeout, sync_playwright
+    from time import time
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome", headless=False)
@@ -72,14 +92,12 @@ def browser_scan(checkpoint):
             page = browser.new_page()
 
             def fetch(url):
-                # Wait for the actual table, not DOMContentLoaded on an intermediate page.
                 started = monotonic()
-                response = page.goto(url, wait_until="commit", timeout=15000)
-                # Let Chrome finish normal JavaScript navigation. No clicks,
-                # cookie imports, CAPTCHA handling or custom browser identity.
+                response = page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                # Normal rendering only. No interaction with access challenges.
                 try:
                     page.locator("table.gall_list tbody tr[data-no] td.gall_writer").first.wait_for(
-                        state="attached", timeout=45000 if url == LIST else 20000
+                        state="attached", timeout=30000 if url == LIST else 15000
                     )
                 except BrowserTimeout:
                     status = response.status if response else 0
@@ -89,19 +107,39 @@ def browser_scan(checkpoint):
                 print(f"Listing rendered in {monotonic() - started:.1f}s")
                 return page.content()
 
-            return read_window(fetch, checkpoint)
+            scan = read_window(fetch, state["scanned_through"])
+            captured, attempted = {}, []
+            if test_article:
+                # Read-only smoke test of a historical already-notified article.
+                try:
+                    get_article(page, 6831)
+                    print("Historical article extraction verified; body discarded")
+                except Exception:
+                    print("::warning::Historical article unavailable; no data retained")
+            else:
+                for no in capture_ids(scan, indexed, state, time()):
+                    attempted.append(no)
+                    try:
+                        captured[str(no)] = get_article(page, no)
+                    except Exception:
+                        print(f"::warning::Private capture deferred for article {no}")
+            scan["attempted"] = attempted
+            return scan, captured
         finally:
             browser.close()
 
 
 if __name__ == "__main__":
-    checkpoint = json.loads(Path("state_dcinside_ha.json").read_text())["scanned_through"]
+    directory = Path(sys.argv[1])
+    state = json.loads(Path("state_dcinside_ha.json").read_text(encoding="utf-8"))
+    feed = json.loads((directory / "feed.json").read_text(encoding="utf-8"))
     try:
-        scan = browser_scan(checkpoint)
+        scan, captured = browser_scan(state, feed[0] if feed else {}, "--sample" in sys.argv)
         print(f"Listing rows={scan['count']} pages={scan['pages']} "
               f"highest={scan['highest']} new matches={len(scan['posts'])}")
     except Exception as exc:
         message = str(exc) if type(exc) is ValueError else type(exc).__name__
         print(f"::warning::Listing unavailable ({message}). Checking Google Alerts.")
-        scan = None
-    Path(sys.argv[1]).write_text(json.dumps(scan), encoding="utf-8")
+        scan, captured = None, {}
+    (directory / "listing.json").write_text(json.dumps(scan), encoding="utf-8")
+    (directory / "captured.json").write_text(json.dumps(captured, ensure_ascii=False), encoding="utf-8")

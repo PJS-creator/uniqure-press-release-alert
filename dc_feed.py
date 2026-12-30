@@ -68,3 +68,18 @@ def load_feed():
         raise ValueError("Feed request failed") from None
     except ET.ParseError:
         raise ValueError("Invalid Atom XML") from None
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+    from pathlib import Path
+
+    try:
+        posts, uncertain = load_feed()
+        # Never persist private Google links, snippets or titles in the job output.
+        feed = [dict.fromkeys(posts, ""), sorted(uncertain)]
+    except Exception as exc:
+        print(f"::warning::Google Alerts unavailable ({type(exc).__name__})")
+        feed = None
+    (Path(sys.argv[1]) / "feed.json").write_text(json.dumps(feed), encoding="utf-8")
