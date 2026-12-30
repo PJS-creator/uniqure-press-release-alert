@@ -1,12 +1,16 @@
 name: Watch DCInside (uniqure, ㅎㅇ)
 
-run-name: ${{ inputs.dry_run && 'DCInside read-only check' || 'Watch DCInside (uniqure, ㅎㅇ)' }}
+run-name: ${{ (inputs.dry_run || inputs.archive_test) && 'DCInside read-only check' || 'Watch DCInside (uniqure, ㅎㅇ)' }}
 
 on:
   workflow_dispatch:
     inputs:
       dry_run:
         description: "실제 목록과 Google 알리미 조회만 실행 (이슈, 체크포인트 변경 없음)"
+        type: boolean
+        default: false
+      archive_test:
+        description: "비공개 저장·재조회 테스트 (임시 브랜치, 공개 이슈 생성 안 함)"
         type: boolean
         default: false
 
@@ -25,7 +29,25 @@ permissions:
   actions: read
 
 jobs:
+  archive-test:
+    if: inputs.archive_test && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install test dependencies
+        run: python -m pip install --quiet --target "$RUNNER_TEMP/libs" requests==2.34.2
+      - name: Test private write and readback
+        env:
+          DC_HA_ARCHIVE_KEY: ${{ secrets.DC_HA_ARCHIVE_KEY }}
+        run: PYTHONPATH="$RUNNER_TEMP/libs" python dc_archive.py "$RUNNER_TEMP" --probe
+
   dcinside-watch:
+    if: ${{ !inputs.archive_test }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
