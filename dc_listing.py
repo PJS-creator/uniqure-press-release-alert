@@ -72,8 +72,16 @@ def browser_scan(checkpoint):
 
             def fetch(url):
                 response = page.goto(url, wait_until="domcontentloaded", timeout=25000)
-                if not response or response.status != 200:
-                    raise ValueError(f"Listing HTTP {response.status if response else 0}")
+                # Let Chrome finish normal JavaScript navigation. No clicks,
+                # cookie imports, CAPTCHA handling or custom browser identity.
+                from playwright.sync_api import TimeoutError as BrowserTimeout
+                try:
+                    page.locator("table.gall_list tbody tr[data-no]").first.wait_for(
+                        state="attached", timeout=15000
+                    )
+                except BrowserTimeout:
+                    status = response.status if response else 0
+                    raise ValueError(f"No listing after page load (initial HTTP {status})") from None
                 if not page.url.startswith(LIST):
                     raise ValueError("Unexpected listing redirect")
                 return page.content()
