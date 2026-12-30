@@ -1,5 +1,7 @@
 name: Watch DCInside (uniqure, ㅎㅇ)
 
+run-name: ${{ inputs.dry_run && 'DCInside read-only check' || 'Watch DCInside (uniqure, ㅎㅇ)' }}
+
 on:
   workflow_dispatch:
     inputs:
@@ -8,27 +10,81 @@ on:
         type: boolean
         default: false
 
+  schedule:
+    # Hourly backup only if the regular cron-job.org dispatch did not succeed.
+    - cron: '27 * * * *'
+
+concurrency:
+  group: dcinside-watch
+  cancel-in-progress: false
+  queue: max
+
 permissions:
-  contents: read
-  issues: read
+  contents: write
+  issues: write
+  actions: read
 
 jobs:
   dcinside-watch:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      PUBLISH: ${{ github.ref == 'refs/heads/main' && !inputs.dry_run }}
     steps:
+      - name: Check for a recent successful production dispatch
+        if: github.event_name == 'schedule'
+        id: backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          endpoint="repos/$GITHUB_REPOSITORY/actions/workflows/watch_dcinside_ha.yml/runs"
+          recent=$(gh api "$endpoint?branch=main&event=workflow_dispatch&status=success&per_page=5" \
+            --jq '[.workflow_runs[] | select(.display_title != "DCInside read-only check")
+              | select((now - (.created_at | fromdateiso8601)) < 3300)] | length') || recent=0
+          if (( recent > 0 )); then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "최근 정기 실행 성공으로 보조 실행을 생략했습니다." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.backup.outputs.skip != 'true'
         with:
           ref: ${{ github.ref_name }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.backup.outputs.skip != 'true'
         with:
           python-version: '3.12'
       - name: Install watcher dependencies
+        if: steps.backup.outputs.skip != 'true'
         run: python -m pip install -q requests==2.34.2 beautifulsoup4==4.15.0 playwright==1.66.1
+      - name: Run isolated delivery and state tests
+        if: steps.backup.outputs.skip != 'true'
+        run: python -m unittest -v test_dcinside_ha
       - name: Check personal listing in a fresh Chrome session
+        if: steps.backup.outputs.skip != 'true'
         run: xvfb-run -a python dc_listing.py "$RUNNER_TEMP/listing.json"
-      - name: Check private Google Alerts feed
+      - name: Check Google Alerts and process matches
+        if: steps.backup.outputs.skip != 'true'
         env:
           DC_GOOGLE_ALERTS_FEED: ${{ secrets.DC_GOOGLE_ALERTS_FEED }}
-        run: python -c 'import dc_feed; dc_feed.load_feed()'
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args=()
+          if [[ "$PUBLISH" == true ]]; then args+=(--publish); fi
+          python watch_dcinside_ha.py "$RUNNER_TEMP/listing.json" "${args[@]}"
+      - name: Commit and verify the checkpoint only after delivery
+        if: steps.backup.outputs.skip != 'true' && env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          file=state_dcinside_ha.json
+          if git diff --quiet -- "$file"; then
+            echo "No state change."
+            exit 0
+          fi
+          endpoint="repos/$GITHUB_REPOSITORY/contents/$file"
+          gh api --method PUT "$endpoint" -f branch=main -f sha="$(git rev-parse HEAD:$file)" \
+            -f message="Update the verified DCInside checkpoint" \
+            -f content="$(base64 -w0 "$file")" --silent
+          test "$(gh api "$endpoint?ref=main" --jq .sha)" = "$(git hash-object "$file")"
+          echo "Verified remote checkpoint."
