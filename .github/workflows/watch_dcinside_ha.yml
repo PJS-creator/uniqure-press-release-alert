@@ -11,7 +11,7 @@ on:
         default: false
 
   schedule:
-    # Hourly backup only if the regular cron-job.org dispatch did not succeed.
+    # Hourly backup only if the regular dispatch did not verify the listing.
     - cron: '27 * * * *'
 
 concurrency:
@@ -31,19 +31,24 @@ jobs:
     env:
       PUBLISH: ${{ github.ref == 'refs/heads/main' && !inputs.dry_run }}
     steps:
-      - name: Check for a recent successful production dispatch
+      - name: Check for a recent confirmed listing
         if: github.event_name == 'schedule'
         id: backup
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           endpoint="repos/$GITHUB_REPOSITORY/actions/workflows/watch_dcinside_ha.yml/runs"
-          recent=$(gh api "$endpoint?branch=main&event=workflow_dispatch&status=success&per_page=5" \
+          run_id=$(gh api "$endpoint?branch=main&event=workflow_dispatch&status=success&per_page=5" \
             --jq '[.workflow_runs[] | select(.display_title != "DCInside read-only check")
-              | select((now - (.created_at | fromdateiso8601)) < 3300)] | length') || recent=0
-          if (( recent > 0 )); then
+              | select((now - (.created_at | fromdateiso8601)) < 3300)][0].id // empty') || run_id=""
+          confirmed=0
+          if [[ -n "$run_id" ]]; then
+            confirmed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" \
+              --jq '[.jobs[].steps[] | select(.name == "Listing confirmed" and .conclusion == "success")] | length') || confirmed=0
+          fi
+          if (( confirmed > 0 )); then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "최근 정기 실행 성공으로 보조 실행을 생략했습니다." >> "$GITHUB_STEP_SUMMARY"
+            echo "최근 정기 실행에서 목록을 확인해 보조 실행을 생략했습니다." >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.backup.outputs.skip != 'true'
@@ -62,7 +67,15 @@ jobs:
         run: python -m unittest -v test_dcinside_ha
       - name: Check personal listing in a fresh Chrome session
         if: steps.backup.outputs.skip != 'true'
-        run: xvfb-run -a python dc_listing.py "$RUNNER_TEMP/listing.json"
+        id: listing
+        run: |
+          xvfb-run -a python dc_listing.py "$RUNNER_TEMP/listing.json"
+          if jq -e '.count > 0' "$RUNNER_TEMP/listing.json" > /dev/null; then
+            echo "confirmed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Listing confirmed
+        if: steps.listing.outputs.confirmed == 'true'
+        run: jq '{highest, count, pages}' "$RUNNER_TEMP/listing.json"
       - name: Check Google Alerts and process matches
         if: steps.backup.outputs.skip != 'true'
         env:
